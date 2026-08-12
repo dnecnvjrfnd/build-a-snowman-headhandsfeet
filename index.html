@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>⛄ Собери снеговика</title>
+<style>
+  * { box-sizing: border-box; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+  html, body { margin:0; height:100%; overflow:hidden; font-family:"Comic Sans MS",sans-serif; background:#e0f7fa; }
+  body { touch-action: none; }
+
+  #startScreen {
+    position: fixed; top:0; left:0; width:100%; height:100%; background:rgba(0,0,0,0.6);
+    display:flex; align-items:center; justify-content:center; z-index:1000;
+  }
+  #startCard {
+    background:#fff; padding:30px 45px; border-radius:40px; text-align:center;
+    max-width:90%; box-shadow:0 15px 30px rgba(0,0,0,0.3); border:5px solid #81c784;
+  }
+  #startCard h2 { font-size:30px; color:#2e7d32; margin:0 0 10px 0; }
+  #startCard p { font-size:18px; color:#5d4037; margin-bottom:20px; }
+  #startBtn {
+    font-size:30px; padding:14px 45px; border-radius:50px; background:#4caf50; color:#fff;
+    border:none; cursor:pointer; box-shadow:0 6px 0 #2e7d32; font-weight:bold;
+  }
+  #startBtn:active{ transform:translateY(4px); box-shadow:0 2px 0 #2e7d32; }
+
+  #game {
+    width:100vw; height:100vh; display:none; flex-direction:column;
+    align-items:center; justify-content:center;
+  }
+  #sceneTitle { font-size:28px; font-weight:bold; color:#2e7d32; margin-bottom:5px; }
+  #statusText { font-size:22px; color:#e65100; margin-bottom:5px; min-height:30px; }
+  #debugText { font-size:16px; color:#555; margin-bottom:5px; min-height:20px; }
+
+  #sceneCanvas {
+    width:95%; max-width:900px; height:80vh; max-height:550px;
+    background:#fff; border-radius:30px; box-shadow:0 8px 25px rgba(0,0,0,0.15);
+    display:block; margin:0 auto;
+  }
+
+  #hint { margin-top:10px; font-size:20px; color:#2e7d32; background:rgba(255,255,255,0.8); padding:6px 16px; border-radius:20px; }
+</style>
+</head>
+<body>
+
+<div id="startScreen">
+  <div id="startCard">
+    <h2>⛄ Собери снеговика</h2>
+    <p>Назови части тела и собери снеговика!</p>
+    <button id="startBtn">Начать ▶</button>
+  </div>
+</div>
+
+<div id="game">
+  <div id="sceneTitle">⛄ Собери снеговика</div>
+  <div id="statusText">🕐 Подготовка...</div>
+  <div id="debugText">🎤 请大声说出关键词</div>
+  <canvas id="sceneCanvas" width="900" height="550"></canvas>
+  <div id="hint">🎤 喊“头”“手”“脚”</div>
+</div>
+
+<script>
+(function(){
+  // ===== DOM =====
+  var startScreen = document.getElementById('startScreen');
+  var gameEl = document.getElementById('game');
+  var startBtn = document.getElementById('startBtn');
+  var canvas = document.getElementById('sceneCanvas');
+  var ctx = canvas.getContext('2d');
+  var sceneTitle = document.getElementById('sceneTitle');
+  var statusText = document.getElementById('statusText');
+  var debugText = document.getElementById('debugText');
+  var hint = document.getElementById('hint');
+
+  // ===== 音频 =====
+  var audioCtx = null;
+  function initAudio(){
+    if(!audioCtx){
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if(AC) audioCtx = new AC();
+    }
+    if(audioCtx && audioCtx.state==='suspended') audioCtx.resume();
+  }
+  function tone(f, dur){
+    if(!audioCtx) return;
+    var o = audioCtx.createOscillator();
+    var g = audioCtx.createGain();
+    o.type='sine'; o.frequency.value=f;
+    g.gain.setValueAtTime(0.15, audioCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime+dur);
+    o.connect(g); g.connect(audioCtx.destination);
+    o.start(); o.stop(audioCtx.currentTime+dur);
+  }
+  function successSound(){ [523,659,784].forEach(function(f,i){ setTimeout(function(){tone(f,0.2);}, i*100); }); }
+  function winSound(){ [523,659,784,1046].forEach(function(f,i){ setTimeout(function(){tone(f,0.3);}, i*150); }); }
+
+  function speak(text){
+    if('speechSynthesis' in window){
+      window.speechSynthesis.cancel();
+      var u=new SpeechSynthesisUtterance(text);
+      u.lang='zh-CN'; u.rate=0.75; u.pitch=1.1; u.volume=1.0;
+      window.speechSynthesis.speak(u);
+    }
+  }
+
+  // ===== 部件数据 =====
+  var parts = {
+    head:      { name:'头', type:'head', dir:'none',  ox:450, oy:100, tx:70, ty:75,  state:0, progress:0 },
+    leftHand:  { name:'手', type:'hand', dir:'left',  ox:400, oy:210, tx:70, ty:190, state:0, progress:0 },
+    rightHand: { name:'手', type:'hand', dir:'right', ox:500, oy:210, tx:70, ty:280, state:0, progress:0 },
+    leftFoot:  { name:'脚', type:'foot', dir:'left',  ox:380, oy:350, tx:70, ty:370, state:0, progress:0 },
+    rightFoot: { name:'脚', type:'foot', dir:'right', ox:520, oy:350, tx:70, ty:460, state:0, progress:0 }
+  };
+
+  var order = ['head','hand','hand','foot','foot'];
+  var orderIndex = 0;
+  var allowVoice = false;
+  var started = false;
+  var gameRunning = false;
+
+  // ===== 语音识别 =====
+  var recognition = null;
+  function matchText(text, words) {
+    if(!text) return false;
+    for (var i=0;i<words.length;i++) {
+      if (text.indexOf(words[i]) !== -1) return true;
+    }
+    return false;
+  }
+
+  function initSpeech(){
+    var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if(!SR) return false;
+    recognition = new SR();
+    recognition.lang = 'zh-CN';
+    recognition.continuous = true;
+    recognition.interimResults = true;
+    recognition.maxAlternatives = 1;
+
+    recognition.onresult = function(event){
+      var interim = '', final = '';
+      for (var i = event.resultIndex; i < event.results.length; ++i) {
+        var text = event.results[i][0].transcript;
+        if (event.results[i].isFinal) final += text;
+        else interim += text;
+      }
+      var combined = (final || interim).trim();
+      if(combined !== ''){
+        debugText.textContent = '识别到: ' + combined;
+        if(allowVoice && gameRunning){
+          var need = order[orderIndex];
+          var ok=false;
+          if(need === 'head' && matchText(combined, ['头','透','投','偷'])) ok=true;
+          if(need === 'hand' && matchText(combined, ['手','首','守','收'])) ok=true;
+          if(need === 'foot' && matchText(combined, ['脚','角','缴','饺'])) ok=true;
+          if(ok) assemblePart(need);
+        }
+      }
+    };
+    recognition.onend = function(){ if(gameRunning){ try{recognition.start()}catch(e){} } };
+    recognition.onerror = function(e){ if(e.error!=='aborted' && gameRunning){ try{recognition.start()}catch(err){} } };
+    return true;
+  }
+
+  function startSpeech(){ if(recognition){ try{recognition.start()}catch(e){} } }
+  function stopSpeech(){ if(recognition){ try{recognition.stop()}catch(e){} } }
+
+  // ===== 组装 =====
+  function assemblePart(type){
+    var found=null;
+    for(var key in parts){ var p=parts[key]; if(p.type===type && p.state===1){ found=p; break; } }
+    if(!found) return;
+    found.state=2; found.progress=0; orderIndex++; successSound();
+    if(orderIndex>=order.length) setTimeout(winGame,600);
+  }
+
+  // ===== 绘制：身体 =====
+  function drawBody(){
+    ctx.fillStyle='#e8f5e9'; ctx.fillRect(340,120,220,320);
+    ctx.fillStyle='#fff';
+    ctx.beginPath(); ctx.ellipse(450,300,90,80,0,0,Math.PI*2); ctx.fill();
+    ctx.strokeStyle='#bdbdbd'; ctx.lineWidth=3; ctx.stroke();
+    ctx.beginPath(); ctx.ellipse(450,200,65,60,0,0,Math.PI*2); ctx.fill(); ctx.stroke();
+    ctx.fillStyle='#333';
+    ctx.beginPath(); ctx.arc(450,220,5,0,Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.arc(450,255,5,0,Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.arc(450,290,5,0,Math.PI*2); ctx.fill();
+    ctx.fillStyle='#e53935'; ctx.fillRect(420,165,60,12);
+    ctx.beginPath(); ctx.arc(440,182,15,0,Math.PI*2); ctx.fill();
+  }
+
+  // 头
+  function drawHead(x,y){
+    ctx.fillStyle='#fff'; ctx.beginPath(); ctx.arc(x,y,32,0,Math.PI*2); ctx.fill(); ctx.strokeStyle='#bdbdbd'; ctx.lineWidth=3; ctx.stroke();
+    ctx.fillStyle='#1e88e5'; ctx.fillRect(x-22,y-42,44,22); ctx.beginPath(); ctx.arc(x,y-48,27,0,Math.PI*2); ctx.fill();
+    ctx.fillStyle='#333'; ctx.beginPath(); ctx.arc(x-11,y-6,4,0,Math.PI*2); ctx.fill(); ctx.beginPath(); ctx.arc(x+11,y-6,4,0,Math.PI*2); ctx.fill();
+    ctx.fillStyle='#ff7043'; ctx.beginPath(); ctx.moveTo(x+5,y+8); ctx.lineTo(x+38,y+10); ctx.lineTo(x+5,y+14); ctx.closePath(); ctx.fill();
+    ctx.fillStyle='#333'; for(var i=-2;i<=2;i++){ ctx.beginPath(); ctx.arc(x+i*5,y+21,1.5,0,Math.PI*2); ctx.fill(); }
+    ctx.fillStyle='#ffcdd2'; ctx.beginPath(); ctx.ellipse(x-22,y+10,6,4,0,0,Math.PI*2); ctx.fill(); ctx.beginPath(); ctx.ellipse(x+22,y+10,6,4,0,0,Math.PI*2); ctx.fill();
+  }
+
+  // 手（树枝从身体内伸出，绿色手套在外端）
+  function drawHand(x,y,dir){
+    var offset=(dir==='left')?-1:1;
+    ctx.strokeStyle='#8d6e63'; ctx.lineWidth=5; ctx.lineCap='round';
+    ctx.beginPath(); ctx.moveTo(x,y); ctx.lineTo(x+offset*35,y-15); ctx.stroke();
+    ctx.lineWidth=3; ctx.beginPath(); ctx.moveTo(x+offset*18,y-8); ctx.lineTo(x+offset*28,y+3); ctx.stroke();
+    ctx.fillStyle='#4caf50'; ctx.beginPath(); ctx.arc(x+offset*40,y-15,10,0,Math.PI*2); ctx.fill(); ctx.strokeStyle='#2e7d32'; ctx.lineWidth=2; ctx.stroke();
+  }
+
+  // ===== 脚：带白点的是脚掌（连接身体），棕色是脚尖 =====
+  function drawFoot(x,y,dir){
+    var offset=(dir==='left')?-1:1;
+
+    // 棕色靴子主体（脚尖方向朝外）
+    ctx.fillStyle='#5d4037';
+    ctx.beginPath(); ctx.ellipse(x + offset*15, y+4, 22, 13, 0, 0, Math.PI*2); ctx.fill();
+    ctx.strokeStyle='#4e342e'; ctx.lineWidth=2; ctx.stroke();
+
+    // 白色脚掌（靠近身体的一侧，连接腿）
+    ctx.fillStyle='#fff';
+    ctx.beginPath(); ctx.ellipse(x - offset*8, y-2, 12, 9, 0, 0, Math.PI*2); ctx.fill();
+    ctx.strokeStyle='#bdbdbd'; ctx.lineWidth=2; ctx.stroke();
+
+    // 脚掌和脚尖的分界线（棕色）
+    ctx.strokeStyle='#4e342e'; ctx.lineWidth=3;
+    ctx.beginPath(); ctx.moveTo(x + offset*2, y-8); ctx.lineTo(x + offset*2, y+10); ctx.stroke();
+  }
+
+  // ===== 场景绘制 =====
+  function drawScene(){
+    ctx.clearRect(0,0,900,550);
+    ctx.fillStyle='#e3f2fd'; ctx.fillRect(0,0,900,550);
+    ctx.fillStyle='#e8f5e9'; ctx.fillRect(0,400,900,150);
+    ctx.fillStyle='#c8e6c9'; ctx.fillRect(0,480,900,70);
+
+    drawBody();
+    for(var key in parts){
+      var p=parts[key];
+      if(p.state===0){ drawPart(p,p.ox,p.oy); }
+      else if(p.state===1){ drawSlot(p); drawPart(p,p.tx,p.ty); }
+      else if(p.state===2){
+        if(p.progress<1){ p.progress+=0.08; if(p.progress>1)p.progress=1; }
+        var px=p.tx+(p.ox-p.tx)*p.progress;
+        var py=p.ty+(p.oy-p.ty)*p.progress;
+        drawPart(p,px,py);
+      }
+    }
+  }
+
+  function drawSlot(p){
+    ctx.strokeStyle='#ffb74d'; ctx.lineWidth=2; ctx.setLineDash([4,4]);
+    ctx.strokeRect(p.tx-35,p.ty-35,70,70); ctx.setLineDash([]);
+  }
+
+  function drawPart(p,x,y){
+    if(p.type==='head') drawHead(x,y);
+    else if(p.type==='hand') drawHand(x,y,p.dir);
+    else if(p.type==='foot') drawFoot(x,y,p.dir);
+  }
+
+  // ===== 分离（3秒后） =====
+  function separateParts(){
+    for(var key in parts){ parts[key].state=1; parts[key].progress=0; }
+    statusText.textContent='Назови части тела и собери снеговика!';
+    hint.textContent='喊“头”“手”“脚”';
+    allowVoice=false;
+    setTimeout(function(){ allowVoice=true; statusText.textContent='开始喊吧！'; },2000);
+  }
+
+  // ===== 胜利 =====
+  function winGame(){
+    gameRunning=false; stopSpeech(); winSound();
+    statusText.textContent='🎉 Молодец!';
+    hint.textContent='Спасибо, до свидания!';
+    speak('真棒！谢谢，再见！');
+    confetti();
+  }
+
+  // 轻柔撒花
+  function confetti(){
+    var particles=[]; var colors=['#ffcc80','#81c784','#4fc3f7','#f48fb1','#b39ddb','#ffd54f'];
+    for(var i=0;i<50;i++){ particles.push({x:Math.random()*canvas.width,y:Math.random()*canvas.height*0.3,vx:(Math.random()-0.5)*2,vy:1+Math.random()*2,rot:Math.random()*Math.PI*2,vr:(Math.random()-0.5)*0.1,color:colors[Math.floor(Math.random()*colors.length)],size:4+Math.random()*6}); }
+    var anim=function(){
+      ctx.clearRect(0,0,900,550); ctx.fillStyle='#e3f2fd'; ctx.fillRect(0,0,900,550); ctx.fillStyle='#e8f5e9'; ctx.fillRect(0,400,900,150);
+      drawBody();
+      for(var key in parts){ drawPart(parts[key],parts[key].ox,parts[key].oy); }
+      for(var i=0;i<particles.length;i++){ var c=particles[i]; c.x+=c.vx;c.y+=c.vy;c.rot+=c.vr; ctx.save();ctx.translate(c.x,c.y);ctx.rotate(c.rot);ctx.fillStyle=c.color;ctx.fillRect(-c.size/2,-c.size/2,c.size,c.size);ctx.restore(); if(c.y>canvas.height){particles.splice(i,1);i--;}}
+      if(particles.length>0){ requestAnimationFrame(anim); }
+      else{ ctx.clearRect(0,0,900,550); ctx.fillStyle='#e3f2fd';ctx.fillRect(0,0,900,550);ctx.fillStyle='#e8f5e9';ctx.fillRect(0,400,900,150); drawBody(); for(var k in parts){drawPart(parts[k],parts[k].ox,parts[k].oy);} }
+    };
+    anim();
+  }
+
+  // ===== 点击槽位发音 =====
+  canvas.addEventListener('click', function(e){
+    if(!started) return;
+    var rect=canvas.getBoundingClientRect(); var scaleX=canvas.width/rect.width; var scaleY=canvas.height/rect.height;
+    var mx=(e.clientX-rect.left)*scaleX; var my=(e.clientY-rect.top)*scaleY;
+    for(var key in parts){ var p=parts[key]; if(p.state===1){ if(mx>=p.tx-35&&mx<=p.tx+35&&my>=p.ty-35&&my<=p.ty+35){ speak(p.name); break; } } }
+  });
+
+  // ===== 开始 =====
+  function startGame(){
+    if(started) return; started=true; initAudio();
+    startScreen.style.display='none'; gameEl.style.display='flex'; gameRunning=true;
+    for(var key in parts){ parts[key].state=0; parts[key].progress=0; }
+    orderIndex=0; allowVoice=false;
+    statusText.textContent='🕐 Подготовка...'; hint.textContent='等待3秒，雪人解体...'; sceneTitle.textContent='⛄ Собери снеговика';
+    drawScene();
+    setTimeout(separateParts,3000);
+    var ok=initSpeech(); if(ok){ setTimeout(startSpeech,500); } else { debugText.textContent='语音不可用'; }
+    requestAnimationFrame(gameLoop);
+  }
+
+  function gameLoop(){ if(!gameRunning) return; drawScene(); requestAnimationFrame(gameLoop); }
+  startBtn.addEventListener('click', startGame);
+})();
+</script>
+</body>
+</html>
